@@ -3,7 +3,7 @@ name: Klima-Push
 on:
   # Alle 4 Stunden, 20 Minuten nach dem Dashboard-Update (Zeiten in UTC)
   schedule:
-    - cron: "15 0,4,8,12,16,20 * * *"
+    - cron: "7 * * * *"
   # Zusätzlich per Knopfdruck (Reiter Actions > Run workflow)
   workflow_dispatch:
 
