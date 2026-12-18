@@ -14,6 +14,8 @@ import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from html.parser import HTMLParser
@@ -33,6 +35,10 @@ FAKTOR = 1.5
 
 # Anzahl Schlagzeilen pro auffälliger Kategorie in der Nachricht
 SCHLAGZEILEN = 2
+
+# Höchstens so viele Kategorien kommen in EINE Nachricht (die mit dem
+# größten Anstieg zuerst). Der Rest wird als "... und N weitere" erwähnt.
+MAX_KATEGORIEN = 6
 
 # Nachts (22 bis 7 Uhr deutsche Zeit) kommt die Nachricht leise,
 # also ohne Ton. Tagsüber normal.
@@ -137,7 +143,15 @@ def auswerten(html):
 
 
 def auffaellig(k):
-    return k["neu"] >= MIN_NEU and k["neu"] >= FAKTOR * max(k["vortag"], 1)
+    # Vortag = 0 gilt als "unklar" (kommt z. B. nach einem Neustart des
+    # Dashboards vor) und löst keine Meldung aus.
+    if k["vortag"] == 0:
+        return False
+    return k["neu"] >= MIN_NEU and k["neu"] >= FAKTOR * k["vortag"]
+
+
+def anstieg(k):
+    return k["neu"] / max(k["vortag"], 1)
 
 
 def kuerzen(text, n=95):
@@ -146,9 +160,12 @@ def kuerzen(text, n=95):
 
 def nachricht_bauen(stand, treffer, kategorien, manuell):
     if treffer:
+        sortiert = sorted(treffer, key=lambda x: -anstieg(x))
+        zeigen = sortiert[:MAX_KATEGORIEN]
+        rest = len(sortiert) - len(zeigen)
         titel = f"Klima-Radar: {len(treffer)} auffällig"
         zeilen = [f"Stand {stand}" if stand else "Neuer Stand"]
-        for k in sorted(treffer, key=lambda x: -x["neu"]):
+        for k in zeigen:
             zeilen.append("")
             zeilen.append(
                 f"▲ {k['id']} {k['titel']}: {k['neu']} neu "
@@ -156,13 +173,23 @@ def nachricht_bauen(stand, treffer, kategorien, manuell):
             )
             for s in k["schlagzeilen"][:SCHLAGZEILEN]:
                 zeilen.append(f"• {kuerzen(s)}")
-        return titel, "\n".join(zeilen)
+        if rest > 0:
+            zeilen.append("")
+            zeilen.append(f"… und {rest} weitere Kategorien (Details im Dashboard)")
+        text = "\n".join(zeilen)
+        # Sicherheitsnetz: ntfy erlaubt ca. 4096 Bytes
+        while len(text.encode("utf-8")) > 3500 and "\n" in text:
+            text = text.rsplit("\n", 1)[0]
+        return titel, text
 
     # nur bei manuellem Testlauf: alles-ruhig-Nachricht
     zeilen = [f"Stand {stand}" if stand else "Stand unbekannt", ""]
     for k in kategorien:
         zeilen.append(f"{k['id']} {k['titel']}: {k['neu']} (Vortag {k['vortag']})")
-    return "Testlauf: nichts auffällig", "\n".join(zeilen)
+    text = "\n".join(zeilen)
+    while len(text.encode("utf-8")) > 3500 and "\n" in text:
+        text = text.rsplit("\n", 1)[0]
+    return "Testlauf: nichts auffällig", text
 
 
 def senden(topic, titel, text, prio):
@@ -185,8 +212,18 @@ def senden(topic, titel, text, prio):
         },
         method="POST",
     )
-    with urllib.request.urlopen(anfrage, timeout=30) as antwort:
-        antwort.read()
+    for versuch in (1, 2):
+        try:
+            with urllib.request.urlopen(anfrage, timeout=30) as antwort:
+                antwort.read()
+            return
+        except urllib.error.HTTPError as fehler:
+            antwort_text = fehler.read().decode("utf-8", errors="replace")[:300]
+            print(f"ntfy-Fehler {fehler.code}: {antwort_text}")
+            if fehler.code >= 500 and versuch == 1:
+                time.sleep(5)  # kurzer zweiter Versuch bei Serverproblemen
+                continue
+            raise
 
 
 def prioritaet():
